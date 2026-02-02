@@ -1,0 +1,208 @@
+local attackanims = {
+    [139369275981139] = true, [111920872708571] = true, [78935059863801] = true,
+    [78432063483146] = true, [74968262036854] = true, [132817836308238] = true,
+    [133963973694098] = true, [98163597193511] = true, [106871536134254] = true,
+    [82666958311998] = true,
+}
+local Services = setmetatable({}, {
+    __index = function(_, serviceName)
+        return game:GetService(serviceName)
+    end
+})
+local Players = Services.Players
+local ReplicatedStorage = Services.ReplicatedStorage
+local RunService = Services.RunService
+local PathfindingService = Services.PathfindingService
+local UserInputService = Services.UserInputService
+local LocalPlayer = Players.LocalPlayer
+local GuiService = Services.GuiService
+local VirtualInputManager = Services.VirtualInputManager
+local Camera = Services.Workspace.CurrentCamera
+
+-- 全局状态变量（持久化存储，重生不重置）
+local flags = {
+    AutoParry = false,
+    AutoGen = false
+}
+local genHitDone = false
+local UIReferences = {} -- 存储UI按钮引用，方便重生后恢复状态
+
+-- ====================== 核心功能逻辑（抽离为独立函数，方便重复调用） ======================
+-- 自动格挡逻辑
+local function AutoParryLogic()
+    while flags.AutoParry and task.wait() do
+        local char = LocalPlayer.Character
+        if not char or not char:FindFirstChild("Parrying Dagger") then continue end
+        for _, v in pairs(Players:GetPlayers()) do
+            if v ~= LocalPlayer and v.Team and v.Team.Name == "Killer" and v.Character then
+                local kChar = v.Character
+                local kHum = kChar:FindFirstChild("Humanoid")
+                local kRoot = kChar:FindFirstChild("HumanoidRootPart")
+                local myRoot = char:FindFirstChild("HumanoidRootPart")
+                if kHum and kRoot and myRoot then
+                    if (kRoot.Position - myRoot.Position).Magnitude <= 15 then
+                        local isAttacking = false
+                        local tracks = kHum:GetPlayingAnimationTracks()
+                        for _, track in ipairs(tracks) do
+                            local animIdStr = track.Animation.AnimationId or ""
+                            local id = tonumber(string.match(animIdStr, "%d+"))
+                            if (id and attackanims[id]) or (track.Name and string.lower(track.Name):find("slash")) then
+                                isAttacking = true
+                                break
+                            end
+                        end
+                        if isAttacking then
+                            ReplicatedStorage.Remotes.Items["Parrying Dagger"].parry:FireServer()
+                            VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+                            VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+                            task.wait(0.5)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- 自动修机逻辑
+local function AutoGenLogic()
+    while flags.AutoGen and task.wait() do
+        local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+        local checkGui = pGui and pGui:FindFirstChild("SkillCheckPromptGui") and pGui.SkillCheckPromptGui:FindFirstChild("Check")
+        if checkGui and checkGui.Visible then
+            local line = checkGui:FindFirstChild("Line")
+            local goal = checkGui:FindFirstChild("Goal")
+            if line and goal then
+                local currentRot = line.Rotation
+                local perfectStart = 104 + goal.Rotation
+                if not genHitDone and currentRot >= (perfectStart + 1) and currentRot <= (perfectStart + 9) then
+                    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+                    if not pg then return end
+                    local survivor = pg:FindFirstChild("Survivor-mob")
+                    if not survivor then return end
+                    local controls = survivor:FindFirstChild("Controls")
+                    if not controls then return end
+                    local button = controls:FindFirstChild("action")
+                    if not button or not (button:IsA("TextButton") or button:IsA("ImageButton")) then return end
+                    for _, ev in ipairs({"MouseButton1Down", "MouseButton1Up", "MouseButton1Click"}) do
+                        if button[ev] then
+                            for _, sig in pairs(getconnections(button[ev])) do
+                                if sig.Function then
+                                    sig.Function()
+                                end
+                            end
+                        end
+                    end
+                    genHitDone = true
+                end
+            end
+        else
+            genHitDone = false
+        end
+    end
+end
+
+-- ====================== 统一UI开关（黑底半透明、可拖动，状态持久化） ======================
+local function CreateFuncUI()
+    -- 先删除旧UI（避免重复创建）
+    local oldGui = LocalPlayer:FindFirstChild("PlayerGui"):FindFirstChild("CoreFuncUI")
+    if oldGui then oldGui:Destroy() end
+
+    local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+    local MainGui = Instance.new("ScreenGui")
+    MainGui.Name = "CoreFuncUI"
+    MainGui.Parent = PlayerGui
+    MainGui.ResetOnSpawn = false -- 关键：UI重生不重置
+
+    -- 主面板（可拖动）
+    local MainFrame = Instance.new("Frame")
+    MainFrame.Size = UDim2.new(0, 210, 0, 95)
+    MainFrame.Position = UDim2.new(0.05, 0, 0.05, 0)
+    MainFrame.BackgroundColor3 = Color3.new(0, 0, 0)
+    MainFrame.BackgroundTransparency = 0.3
+    MainFrame.BorderSizePixel = 1
+    MainFrame.BorderColor3 = Color3.new(0.3, 0.3, 0.3)
+    MainFrame.Active = true
+    MainFrame.Draggable = true
+    MainFrame.Parent = MainGui
+
+    -- 面板标题
+    local Title = Instance.new("TextLabel")
+    Title.Size = UDim2.new(1, 0, 0, 22)
+    Title.BackgroundColor3 = Color3.new(0.1, 0.1, 0.1)
+    Title.BackgroundTransparency = 0.3
+    Title.Text = "看什么看, 没见过ui？"
+    Title.TextColor3 = Color3.new(1, 1, 1)
+    Title.TextSize = 12
+    Title.Font = Enum.Font.SourceSansBold
+    Title.Parent = MainFrame
+
+    -- 创建开关按钮通用方法
+    local function CreateButton(text, yPos, flagKey)
+        local Btn = Instance.new("TextButton")
+        Btn.Size = UDim2.new(0.92, 0, 0, 26)
+        Btn.Position = UDim2.new(0.04, 0, 0, yPos)
+        Btn.BackgroundColor3 = Color3.new(0.2, 0.2, 0.2)
+        Btn.BackgroundTransparency = 0.3
+        -- 恢复上次的开关状态
+        local isOn = flags[flagKey]
+        Btn.Text = text .. (isOn and " [开启]" or " [关闭]")
+        Btn.TextColor3 = Color3.new(1, 1, 1)
+        Btn.TextSize = 11
+        Btn.Font = Enum.Font.SourceSans
+        Btn.Parent = MainFrame
+        Btn:SetAttribute("IsOn", isOn)
+        Btn:SetAttribute("FlagKey", flagKey)
+
+        -- 存储按钮引用
+        UIReferences[flagKey] = Btn
+
+        Btn.MouseButton1Click:Connect(function()
+            local isOn = not Btn:GetAttribute("IsOn")
+            Btn:SetAttribute("IsOn", isOn)
+            Btn.Text = text .. (isOn and " [开启]" or " [关闭]")
+            flags[flagKey] = isOn -- 更新全局状态
+
+            -- 启动对应功能逻辑
+            if isOn then
+                if flagKey == "AutoParry" then
+                    task.spawn(AutoParryLogic)
+                elseif flagKey == "AutoGen" then
+                    genHitDone = false
+                    task.spawn(AutoGenLogic)
+                end
+            end
+        end)
+
+        -- 初始状态为开启时，直接启动功能
+        if isOn then
+            if flagKey == "AutoParry" then
+                task.spawn(AutoParryLogic)
+            elseif flagKey == "AutoGen" then
+                task.spawn(AutoGenLogic)
+            end
+        end
+
+        return Btn
+    end
+
+    -- 1. 超牛逼格挡（需匕首）
+    CreateButton("自动格挡 (需手持匕首)", 27, "AutoParry")
+    -- 2. 自动修脚（机）
+    CreateButton("自动修机", 58, "AutoGen")
+end
+
+-- ====================== 重生监听（关键：角色重生后重建UI并恢复功能） ======================
+local function OnCharacterAdded(char)
+    char:WaitForChild("HumanoidRootPart") -- 等待角色加载完成
+    CreateFuncUI() -- 重建UI（自动恢复之前的开关状态）
+end
+
+-- 哎哟我去UI
+CreateFuncUI()
+
+-- nono（首次加载+后续重生都触发）
+if LocalPlayer.Character then
+    OnCharacterAdded(LocalPlayer.Character)
+end
+LocalPlayer.CharacterAdded:Connect(OnCharacterAdded)
